@@ -157,6 +157,20 @@ struct InputState {
                         ///< placeholder.
 };
 
+/// Generic source decorations. Offsets are UTF-8 bytes in the input, [begin, end).
+struct InputDecoration {
+  int begin = 0;
+  int end = 0;
+  Decorator style;
+};
+
+/// Non-editable text attached to a zero-based source line.
+struct InputLineAnnotation {
+  int line = 0;
+  std::string text;
+  Decorator style;
+};
+
 /// @brief Option for the Input component.
 /// @ingroup component
 struct InputOption {
@@ -192,6 +206,9 @@ struct InputOption {
   // The char position of the cursor:
   Ref<int> cursor_position = 0;
   Ref<int> selection_position = -1;
+
+  std::function<std::vector<InputDecoration>()> decorations;
+  std::function<std::vector<InputLineAnnotation>()> annotations;
 };
 
 /// @brief Option for the Radiobox component.

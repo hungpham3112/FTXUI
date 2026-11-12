@@ -17,6 +17,7 @@
 #include "ftxui/component/mouse.hpp"  // for Mouse, Mouse::Left, Mouse::Pressed
 #include "ftxui/component/screen_interactive.hpp"  // for Component
 #include "ftxui/dom/elements.hpp"  // for operator|, reflect, text, Element, xflex, hbox, Elements, frame, operator|=, vbox, focus, focusCursorBarBlinking, select
+#include "ftxui/dom/node.hpp"
 #include "ftxui/screen/box.hpp"    // for Box
 #include "ftxui/screen/string.hpp"           // for string_width
 #include "ftxui/screen/string_internal.hpp"  // for GlyphNext, GlyphPrevious, WordBreakProperty, EatCodePoint, CodepointToWordBreakProperty, IsFullWidth, WordBreakProperty::ALetter, WordBreakProperty::CR, WordBreakProperty::Double_Quote, WordBreakProperty::Extend, WordBreakProperty::ExtendNumLet, WordBreakProperty::Format, WordBreakProperty::Hebrew_Letter, WordBreakProperty::Katakana, WordBreakProperty::LF, WordBreakProperty::MidLetter, WordBreakProperty::MidNum, WordBreakProperty::MidNumLet, WordBreakProperty::Newline, WordBreakProperty::Numeric, WordBreakProperty::Regional_Indicator, WordBreakProperty::Single_Quote, WordBreakProperty::WSegSpace, WordBreakProperty::ZWJ
@@ -88,6 +89,71 @@ bool IsWordCharacter(const std::string& input, size_t iter) {
   return IsWordCodePoint(ucs);
 }
 
+// Keep source geometry even outside the visible stencil, for scrolled mouse mapping.
+class InputSourceRow : public Node {
+ public:
+  InputSourceRow(Element child, Box& source_box)
+      : Node({std::move(child)}), source_box_(source_box) {}
+
+  void SetBox(Box box) override {
+    Node::SetBox(box);
+    source_box_ = box;
+    children_[0]->SetBox(box);
+  }
+
+ private:
+  Box& source_box_;
+};
+
+// Resolve annotation placement using allocated width, not the previous frame.
+class AnnotatedInputLine : public Node {
+ public:
+  AnnotatedInputLine(Element source, InputLineAnnotation annotation,
+                     int source_width)
+      : Node({std::move(source), paragraph(annotation.text)}),
+        source_width_(source_width), annotation_width_(string_width(annotation.text)) {
+    if (annotation.style)
+      children_[1] = annotation.style(children_[1]);
+  }
+
+  void ComputeRequirement() override {
+    Node::ComputeRequirement();
+    requirement_ = children_[0]->requirement();
+    requirement_.min_x = 1;
+    requirement_.min_y = inline_ ? 1 : 1 + children_[1]->requirement().min_y;
+    requirement_.flex_grow_x = 1;
+  }
+
+  void SetBox(Box box) override {
+    Node::SetBox(box);
+    const bool fits = source_width_ + 2 + annotation_width_ <= box.x_max - box.x_min + 1;
+    changed_ = fits != inline_;
+    inline_ = fits;
+    Box source = box;
+    source.y_max = source.y_min;
+    if (inline_)
+      source.x_max = source.x_min + source_width_ - 1;
+    children_[0]->SetBox(source);
+    Box note = box;
+    note.x_min += inline_ ? source_width_ + 2 : 2;
+    note.x_min = std::min(note.x_min, note.x_max);
+    if (!inline_)
+      ++note.y_min;
+    children_[1]->SetBox(note);
+  }
+
+  void Check(Status* status) override {
+    Node::Check(status);
+    status->need_iteration |= changed_;
+  }
+
+ private:
+  int source_width_;
+  int annotation_width_;
+  bool inline_ = true;
+  bool changed_ = false;
+};
+
 // An input box. The user can type text into it.
 class InputBase : public ComponentBase, public InputOption {
  public:
@@ -114,13 +180,62 @@ class InputBase : public ComponentBase, public InputOption {
 
     auto transform_func = transform ? transform : InputOption::Default().transform;
 
-    if (content->empty()) {
+    const auto ranges = decorations ? decorations() : std::vector<InputDecoration>{};
+    const auto notes = annotations ? annotations() : std::vector<InputLineAnnotation>{};
+    if (content->empty() && ranges.empty() && notes.empty()) {
+      decorated_ = false;
+      source_boxes_.clear();
       auto element = text(placeholder()) | xflex | frame;
       return transform_func({std::move(element), hovered_, is_focused, true}) | focus | reflect(box_);
     }
 
     Elements elements;
-    const std::vector<std::string> lines = Split(*content);
+    const std::vector<std::string> lines = content->empty() ? std::vector<std::string>{""} : Split(*content);
+    source_boxes_.assign(lines.size(), Box{});
+
+    if (!ranges.empty() || !notes.empty()) {
+      cursor_position() = util::clamp(cursor_position(), 0, (int)content->size());
+      int offset = 0;
+      int cursor_line = 0;
+      for (size_t i = 0; i < lines.size(); ++i) {
+        Elements glyphs;
+        const auto& line = lines[i];
+        const int end = offset + static_cast<int>(line.size());
+        if (cursor_position() >= offset && cursor_position() <= end)
+          cursor_line = static_cast<int>(i);
+        const int s_min = std::min(cursor_position(), selection_position());
+        const int s_max = std::max(cursor_position(), selection_position());
+        for (int local = 0; local <= static_cast<int>(line.size());) {
+          const int next = local == static_cast<int>(line.size()) ? local + 1 : static_cast<int>(GlyphNext(line, local));
+          const int index = offset + local;
+          auto glyph = local == static_cast<int>(line.size()) ? text(" ") : Text(line.substr(local, next - local));
+          for (const auto& range : ranges) {
+            if (range.style && ((range.begin < offset + next && range.end > index) ||
+                                (range.begin == range.end && range.begin == index)))
+              glyph = range.style(glyph);
+          }
+          if (selection_position() >= 0 && index >= s_min && index < s_max)
+            glyph |= bgcolor(Color::Blue);
+          if (index == cursor_position())
+            glyph |= focused | reflect(cursor_box_);
+          glyphs.push_back(glyph);
+          local = next;
+        }
+        Element source = std::make_shared<InputSourceRow>(hbox(std::move(glyphs)) | xframe, source_boxes_[i]);
+        const auto note = std::find_if(notes.begin(), notes.end(), [i](const InputLineAnnotation& n) {
+          return n.line == static_cast<int>(i);
+        });
+        if (note != notes.end())
+          source = std::make_shared<AnnotatedInputLine>(source, *note, string_width(line) + 1);
+        // Annotations must not increase the editor's minimum horizontal size.
+        elements.push_back(source | xflex);
+        offset = end + 1;
+      }
+      decorated_ = true;
+      auto element = vbox(std::move(elements), cursor_line) | yframe;
+      return transform_func({std::move(element), hovered_, is_focused, false}) | xflex | reflect(box_);
+    }
+    decorated_ = false;
 
     cursor_position() = util::clamp(cursor_position(), 0, (int)content->size());
 
@@ -557,6 +672,30 @@ Element Text(const std::string& input) {
       return 0;
     }
 
+    if (decorated_ && !source_boxes_.empty()) {
+      const auto lines = Split(*content);
+      size_t line_index = 0;
+      for (size_t i = 0; i < source_boxes_.size(); ++i) {
+        if (source_boxes_[i].y_min <= event.mouse().y)
+          line_index = i;
+      }
+      int offset = 0;
+      for (size_t i = 0; i < line_index; ++i)
+        offset += static_cast<int>(lines[i].size()) + 1;
+      int column = std::max(0, event.mouse().x - source_boxes_[line_index].x_min);
+      // xframe may have scrolled this line to keep the cursor visible.
+      if (cursor_position() >= offset && cursor_position() <= offset + static_cast<int>(lines[line_index].size())) {
+        column = string_width(lines[line_index].substr(0, cursor_position() - offset)) +
+                 event.mouse().x - cursor_box_.x_min;
+      }
+      int local = 0;
+      while (column > 0 && local < static_cast<int>(lines[line_index].size())) {
+        column -= static_cast<int>(GlyphWidth(lines[line_index], local));
+        local = static_cast<int>(GlyphNext(lines[line_index], local));
+      }
+      return offset + local;
+    }
+
     // Find the line and index of the cursor.
     std::vector<std::string> lines = Split(*content);
     int cursor_line_before_mouse = 0;
@@ -605,6 +744,8 @@ bool HandleInsert() {
 
   Box box_;
   Box cursor_box_;
+  std::vector<Box> source_boxes_;
+  bool decorated_ = false;
 };
 
 }  // namespace
